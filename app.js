@@ -708,7 +708,7 @@ function openImage(src) {
 }
 
 // ---------- зашифрованная библиотека (публикация) ----------
-// data/library.enc = соль(16) | iv(12) | AES-256-GCM(gzip(JSON библиотеки)); ключ — PBKDF2-SHA256 из пароля.
+// data/library.enc = соль(16) | iv(12) | AES-256-GCM(gzip(JSON {lib})); ключ — PBKDF2-SHA256 из пароля.
 // Картинки отдельно: data/img/<имя>.enc = iv(12) | AES-256-GCM(jpeg) тем же ключом. Их качаем и расшифровываем,
 // только когда открыт пост с ними, поэтому первый вход лёгкий. Пароль спрашиваем один раз и храним на устройстве.
 // Локально (папка app) лежат открытые library.json и img/.
@@ -752,8 +752,8 @@ async function decryptLibrary(buf, pass) {
   const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: 310000, hash: "SHA-256" }, base,
     { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
   const zipped = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
-  const lib = await new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
-  return { lib, key };
+  const data = await new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+  return { lib: data.lib || data, key };
 }
 
 function decryptImage(name) {
