@@ -819,14 +819,18 @@ function askPassword(wrong) {
 }
 
 async function loadLibrary() {
-  const res = await fetch("data/library.enc", { cache: "no-cache" });
-  if (!res.ok) {
+  // опубликованная сборка помечена в index.html, поэтому экран пароля показываем сразу, не дожидаясь сервера
+  const encrypted = document.querySelector('meta[name="reader-data"]')?.content === "encrypted";
+  if (!encrypted) {
     const open = await fetch("data/library.json", { cache: "no-cache" });
     if (!open.ok) throw new Error(open.status);
     return open.json();
   }
   // шифр качается, пока человек вводит пароль
-  const bytes = readBody(res);
+  const bytes = fetch("data/library.enc", { cache: "no-cache" }).then((res) => {
+    if (!res.ok) throw new Error(res.status);
+    return readBody(res);
+  });
   bytes.catch(() => {});
   let pass = store.get("pass", null), wrong = false;
   for (;;) {
