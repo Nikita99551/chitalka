@@ -196,6 +196,11 @@ svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-widt
 .prose figure { margin: 1.1em 0 1.3em; }
 .prose figure button { display: block; width: 100%; border-radius: 12px; overflow: hidden; background: var(--fill); }
 .prose figure img { display: block; width: 100%; height: auto; }
+/* зашифрованная вставка, пока расшифровывается: место под картинку, чтобы текст не прыгал сильно */
+.prose figure button.loading { min-height: 160px; animation: breathe 1.4s ease-in-out infinite alternate; }
+.prose figure button.failed { padding: 16px; font: 15px/1.4 var(--sans); color: var(--label-2); text-align: center; }
+@keyframes breathe { from { opacity: 0.55; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .prose figure button.loading { animation: none; } }
 .prose a { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 
 .after { max-width: 680px; margin: 34px auto 0; }

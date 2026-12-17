@@ -354,7 +354,7 @@ function postView(id, peek = false) {
     else if (type === "h") html += `<h2>${linkify(val)}</h2>`;
     else if (type === "q") html += `<blockquote><p>${linkify(val)}</p></blockquote>`;
     else if (type === "li") list = (list || "") + `<li>${linkify(val)}</li>`;
-    else if (type === "img") html += `<figure><button data-img="${esc(imgSrc(val))}" aria-label="Открыть картинку на весь экран"><img src="${esc(imgSrc(val))}" alt="Вставка из поста: скриншот или фото" loading="lazy"></button></figure>`;
+    else if (type === "img") html += figureHtml(val);
   }
   if (list !== null) html += `<ul>${list}</ul>`;
   const tags = p.tags.map((t) => TAG.get(t)).filter(Boolean);
@@ -509,6 +509,7 @@ function render(r, dir) {
   app.insertAdjacentHTML("beforeend", v.nav + (v.bottom || tabbar()));
   if (leaving) setTimeout(() => leaving.remove(), 400);
   bind(r);
+  hydrateImages(screen);
   syncChrome();
   // большой заголовок уезжает — показываем маленький в навбаре
   if (titleObserver) titleObserver.disconnect();
@@ -531,7 +532,7 @@ function bind(r) {
     b.onclick = () => { state.uni = b.dataset.uni; store.set("uni", state.uni); render(r, "none"); };
   }
   for (const b of document.querySelectorAll("[data-go]")) b.onclick = () => go(b.dataset.go);
-  for (const b of document.querySelectorAll("[data-img]")) b.onclick = () => openImage(b.dataset.img);
+  for (const b of document.querySelectorAll("[data-img]")) b.onclick = () => { if (b.dataset.img) openImage(b.dataset.img); };
   const aa = $("#aa");
   if (aa) aa.onclick = openSheet;
   const un = $("#unread");
@@ -589,6 +590,7 @@ function startPeek() {
   under.className = "screen under" + (v.reading ? " is-reading" : "");
   under.innerHTML = v.html;
   for (const el of under.querySelectorAll("[id]")) el.removeAttribute("id");
+  hydrateImages(under);
   under.style.top = -(scrolls[target] || 0) + "px";
   const cur = $("#app .screen:not(.under):not(.leaving)");
   $("#app").prepend(under);
@@ -706,18 +708,91 @@ function openImage(src) {
 }
 
 // ---------- зашифрованная библиотека (публикация) ----------
-// data/library.enc = соль(16) | iv(12) | AES-256-GCM(gzip(JSON {lib, img})); ключ — PBKDF2-SHA256 из пароля.
-// Пароль спрашиваем один раз и храним на устройстве. Локально (папка app) лежит открытый library.json.
-const IMG = {};   // имя вставки → blob-URL
-const imgSrc = (name) => IMG[name] || "img/" + name;
+// data/library.enc = соль(16) | iv(12) | AES-256-GCM(gzip(JSON библиотеки)); ключ — PBKDF2-SHA256 из пароля.
+// Картинки отдельно: data/img/<имя>.enc = iv(12) | AES-256-GCM(jpeg) тем же ключом. Их качаем и расшифровываем,
+// только когда открыт пост с ними, поэтому первый вход лёгкий. Пароль спрашиваем один раз и храним на устройстве.
+// Локально (папка app) лежат открытые library.json и img/.
+let KEY = null;                 // ключ после верного пароля; null — открытая локальная версия
+const IMG = {};                 // имя вставки → blob-URL расшифрованной картинки
+const imgJobs = {};             // имя вставки → обещание blob-URL (чтобы не качать дважды)
+let loadShare = 0;              // доля скачанного шифра библиотеки, 0…1
+let waitingForData = false;     // пароль введён, ждём конец скачивания
 
-async function decrypt(buf, pass) {
+function showProgress() {
+  const pct = Math.round(loadShare * 100) + "%";
+  const boot = $(".boot");
+  if (boot) boot.textContent = `Загружаю библиотеку… ${pct}`;
+  const btn = $("#lock button");
+  if (btn && waitingForData) btn.textContent = loadShare < 1 ? `Загружаю… ${pct}` : "Открываю…";
+}
+
+// тело ответа по кусочкам, чтобы показывать процент
+async function readBody(res) {
+  const total = +res.headers.get("content-length") || 0;
+  if (!res.body || !total) return new Uint8Array(await res.arrayBuffer());
+  const reader = res.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    loadShare = Math.min(1, got / total);
+    showProgress();
+  }
+  const out = new Uint8Array(got);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
+async function decryptLibrary(buf, pass) {
   const salt = buf.slice(0, 16), iv = buf.slice(16, 28), ct = buf.slice(28);
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
   const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: 310000, hash: "SHA-256" }, base,
     { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
   const zipped = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
-  return new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+  const lib = await new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+  return { lib, key };
+}
+
+function decryptImage(name) {
+  if (!imgJobs[name]) {
+    imgJobs[name] = (async () => {
+      const res = await fetch(`data/img/${encodeURIComponent(name)}.enc`);
+      if (!res.ok) throw new Error(res.status);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      const jpg = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, KEY, buf.slice(12));
+      return (IMG[name] = URL.createObjectURL(new Blob([jpg], { type: "image/jpeg" })));
+    })();
+    imgJobs[name].catch(() => delete imgJobs[name]);   // не вышло — попробуем при следующем открытии
+  }
+  return imgJobs[name];
+}
+
+// вставка в посте: в открытой версии — файл img/, в зашифрованной — расшифруется после отрисовки
+function figureHtml(name) {
+  const alt = "Вставка из поста: скриншот или фото";
+  if (!KEY || IMG[name]) {
+    const src = esc(IMG[name] || "img/" + name);
+    return `<figure><button data-img="${src}" aria-label="Открыть картинку на весь экран"><img src="${src}" alt="${alt}" loading="lazy"></button></figure>`;
+  }
+  return `<figure><button class="loading" data-img="" aria-label="Открыть картинку на весь экран"><img data-enc="${esc(name)}" alt="${alt}"></button></figure>`;
+}
+function hydrateImages(root) {
+  if (!KEY || !root) return;
+  for (const img of root.querySelectorAll("img[data-enc]")) {
+    const name = img.dataset.enc;
+    img.removeAttribute("data-enc");
+    decryptImage(name).then((url) => {
+      img.src = url;
+      const btn = img.closest("button");
+      if (btn) { btn.dataset.img = url; btn.classList.remove("loading"); }
+    }).catch(() => {
+      const btn = img.closest("button");
+      if (btn) { btn.classList.remove("loading"); btn.classList.add("failed"); btn.textContent = "Картинка не загрузилась. Открой пост ещё раз."; }
+    });
+  }
 }
 
 function askPassword(wrong) {
@@ -734,7 +809,9 @@ function askPassword(wrong) {
     const form = $("#lock");
     form.onsubmit = (e) => {
       e.preventDefault();
-      form.querySelector("button").textContent = "Открываю…";
+      waitingForData = true;
+      form.querySelector("button").disabled = true;
+      showProgress();
       resolve($("#pass").value.trim());
     };
     setTimeout(() => $("#pass").focus(), 50);
@@ -742,27 +819,29 @@ function askPassword(wrong) {
 }
 
 async function loadLibrary() {
-  const enc = await fetch("data/library.enc", { cache: "no-cache" });
-  if (!enc.ok) {
-    const res = await fetch("data/library.json", { cache: "no-cache" });
-    if (!res.ok) throw new Error(res.status);
-    return res.json();
+  const res = await fetch("data/library.enc", { cache: "no-cache" });
+  if (!res.ok) {
+    const open = await fetch("data/library.json", { cache: "no-cache" });
+    if (!open.ok) throw new Error(open.status);
+    return open.json();
   }
-  const buf = new Uint8Array(await enc.arrayBuffer());
+  // шифр качается, пока человек вводит пароль
+  const bytes = readBody(res);
+  bytes.catch(() => {});
   let pass = store.get("pass", null), wrong = false;
   for (;;) {
     if (!pass) pass = await askPassword(wrong);
+    const buf = await bytes;          // сбой сети — наружу, на экран «Не удалось загрузить»
     try {
-      const data = await decrypt(buf, pass);
+      const { lib, key } = await decryptLibrary(buf, pass);
       store.set("pass", pass);
-      for (const [name, b64] of Object.entries(data.img)) {
-        IMG[name] = URL.createObjectURL(new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type: "image/jpeg" }));
-      }
-      return data.lib;
+      KEY = key;
+      return lib;
     } catch (e) {
       store.set("pass", null);
       pass = null;
       wrong = true;
+      waitingForData = false;
     }
   }
 }
